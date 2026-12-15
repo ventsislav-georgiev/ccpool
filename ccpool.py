@@ -663,7 +663,38 @@ def cmd_rm(args) -> int:
     return 0
 
 
+LAUNCH_PROVIDERS = ("claude", "codex")
+
+
 def cmd_launch(args) -> int:
+    if args.list_providers:
+        if args.rest or any(x is not None for x in
+                            (args.provider, args.port, args.account, args.session, args.threshold)):
+            print("ccpool: use --list-providers alone", file=sys.stderr)
+            return 2
+        print(json.dumps({"providers": LAUNCH_PROVIDERS}))
+        return 0
+    if args.provider == "codex":
+        if args.port is not None or (args.rest and args.rest[0] != "--"):
+            print("ccpool: --port and TOOL are Claude only. Pass Codex arguments after --.", file=sys.stderr)
+            return 2
+        if args.account is not None and (args.session is not None or args.threshold is not None):
+            print("ccpool: --account cannot be combined with --session or --threshold", file=sys.stderr)
+            return 2
+        import pool_cli
+        args.action = "launch" if args.account is not None else "launch-auto"
+        if args.threshold is None:
+            args.threshold = pool_cli.default_threshold()
+        return pool_cli.execute(HOME, args, write_atomic)
+    if any(x is not None for x in (args.account, args.session, args.threshold)):
+        print("ccpool: --account, --session and --threshold require --provider codex", file=sys.stderr)
+        return 2
+    if args.port is None:
+        args.port = PORT
+    return launch_claude(args)
+
+
+def launch_claude(args) -> int:
     """`ollama launch claude`, for the pool: run a tool pointed at the proxy,
     starting the proxy first if nothing answers.
 
@@ -834,9 +865,13 @@ def main(argv=None) -> int:
     p.add_argument("--port", type=int, default=PORT)
     p.set_defaults(fn=lambda a: __import__("ccpool_proxy").serve(port=a.port))
 
-    p = sub.add_parser("launch", help="run claude (or TOOL) through the proxy, "
-                                      "starting the proxy if it is down")
-    p.add_argument("--port", type=int, default=PORT)
+    p = sub.add_parser("launch", help="start Claude through the proxy or Codex with a pooled profile")
+    p.add_argument("--list-providers", action="store_true", help="print supported launch providers as JSON")
+    p.add_argument("--provider", choices=LAUNCH_PROVIDERS, help="default: claude")
+    p.add_argument("--port", type=int, help="Claude proxy port")
+    p.add_argument("--account", help="launch this Codex profile instead of selecting automatically")
+    p.add_argument("--session", help="prefer a recent eligible Codex session match")
+    p.add_argument("--threshold", metavar="PERCENT", help="soft Codex placement threshold, 50 to 100")
     p.add_argument("rest", nargs=argparse.REMAINDER, metavar="[TOOL] [-- ARGS]")
     p.set_defaults(fn=cmd_launch)
 

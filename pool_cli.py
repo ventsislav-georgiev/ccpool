@@ -312,10 +312,14 @@ def run(home, args, write_atomic):
     return snapshot
 
 
+def default_threshold():
+    return os.environ.get("CCPOOL_PLACEMENT_THRESHOLD", "100")
+
+
 def register(parser, home, write_atomic):
     def selection_options(p):
         p.add_argument("--session", help="prefer a recent eligible session match")
-        p.add_argument("--threshold", default=os.environ.get("CCPOOL_PLACEMENT_THRESHOLD", "100"),
+        p.add_argument("--threshold", default=default_threshold(),
                        metavar="PERCENT", help="soft placement threshold, 50 to 100 percent used")
 
     sub = parser.add_subparsers(dest="action", required=True)
@@ -351,15 +355,16 @@ def register(parser, home, write_atomic):
     p = sub.add_parser("observe", help="consume live Codex app-server notifications from stdin")
     p.add_argument("account", help="local label for this Codex login")
 
-    def main(args):
-        try:
-            result = run(home, args, write_atomic)
-            if result is not None:
-                print(json.dumps(result, allow_nan=False))
-            return 0
-        except (ValueError, OSError, RecursionError, AttributeError, TypeError) as exc:
-            detail = str(exc) if type(exc) is ValueError else "invalid data or inaccessible pool files or Codex CLI"
-            print(json.dumps({"error": detail}), file=sys.stderr)
-            return 2
+    parser.set_defaults(fn=lambda args: execute(home, args, write_atomic))
 
-    parser.set_defaults(fn=main)
+
+def execute(home, args, write_atomic):
+    try:
+        result = run(home, args, write_atomic)
+        if result is not None:
+            print(json.dumps(result, allow_nan=False))
+        return 0
+    except (ValueError, OSError, RecursionError, AttributeError, TypeError) as exc:
+        detail = str(exc) if type(exc) is ValueError else "invalid data or inaccessible pool files or Codex CLI"
+        print(json.dumps({"error": detail}), file=sys.stderr)
+        return 2

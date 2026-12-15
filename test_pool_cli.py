@@ -72,6 +72,37 @@ class PoolCLI(unittest.TestCase):
             return [json.loads(s) for s in result.stdout.splitlines()]
         return json.loads(result.stdout)
 
+    def launch(self, *args, fails=False):
+        result = subprocess.run([sys.executable, "-B", str(CLI), "launch", *args],
+                                env=self.env, text=True, capture_output=True, timeout=8)
+        self.assertEqual(result.returncode, 2 if fails else 0, result.stderr + result.stdout)
+        if fails:
+            self.assertFalse(result.stdout)
+            self.assertTrue(result.stderr)
+        else:
+            return json.loads(result.stdout)
+
+    def test_provider_dispatch(self):
+        self.assertEqual(self.launch("--list-providers"), {"providers": ["claude", "codex"]})
+        codex = ("--provider", "codex")
+        self.launch(*codex, fails=True)  # No observations, never try Claude.
+        self.assertEqual(self.launch(*codex, "--account", "work"), {"launched": []})
+        argv = ["--model", "a; b", "--", "--account"]
+        self.assertEqual(self.launch(*codex, "--session", "new", "--threshold", "80", "--", *argv),
+                         {"launched": argv})
+        self.cli("hold", "work")
+        self.launch(*codex, fails=True)
+        self.launch(*codex, "--account", "work", fails=True)
+
+    def test_refuse_mixed_launch_options(self):
+        self.cli("refresh", "work")
+        for options in [("--port", "8790"), ("tool",), ("--account", "work", "--session", "a"),
+                        ("--account", "work", "--threshold", "90"), ("--threshold", "1")]:
+            self.launch("--provider", "codex", *options, fails=True)
+        self.launch("--account", "work", fails=True)
+        self.launch("--provider", "invalid", fails=True)
+        self.launch("--list-providers", "--provider", "codex", fails=True)
+
     def test_scoped_refresh_and_launch(self):
         self.cli("register", "duplicate", str(self.profile), fails=True)
         self.cli("refresh", "work")

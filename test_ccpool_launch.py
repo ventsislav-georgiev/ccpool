@@ -134,7 +134,7 @@ def main():
 
     try:
         print("\nProxy down: launch starts it, then runs claude through it")
-        rc, so, se = finish(launch(env, "--port", str(port), "--", "--model", "opus"))
+        rc, so, se = finish(launch(env, "--provider", "claude", "--port", str(port), "--", "--model", "opus"))
         check("exits with the tool's status", rc == 0, f"{rc} {se}")
         check("claude gets the args after --, pointed at the proxy",
               ran(out)[-1:] == [{"argv": ["--model", "opus"],

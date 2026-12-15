@@ -183,7 +183,23 @@ ccpool proxy &
 ANTHROPIC_BASE_URL=http://127.0.0.1:8790 claude
 ```
 
-`ccpool launch` does the live-session setup in one step, the way
+For a launcher that supports either CLI, choose the provider explicitly.
+
+```sh
+ccpool launch --list-providers          # {"providers": ["claude", "codex"]}
+ccpool launch --provider claude -- --model opus
+ccpool launch --provider codex          # same selection and checks as pool launch-auto
+ccpool launch --provider codex --account work -- --model MODEL
+```
+
+Discovery lists supported commands without probing quotas or reading credentials.
+Codex automatic placement needs a registered profile with a fresh observation.
+It accepts the same `--session` and `--threshold` hints as `pool launch-auto`.
+An explicit account skips ranking. Both paths refresh and validate before
+starting Codex with the selected `CODEX_HOME`. A refusal ends the launch.
+Pass CLI arguments after `--`. The proxy port and custom tool are Claude only.
+
+For Claude, `ccpool launch` does the live-session setup in one step, the way
 `ollama launch claude` does for Ollama. It starts the proxy if nothing answers on
 the port, then runs `claude` with `ANTHROPIC_BASE_URL` pointed at it:
 
