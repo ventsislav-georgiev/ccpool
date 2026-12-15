@@ -695,7 +695,7 @@ def cmd_schedule(args) -> int:
         except Exception:       # a hand-edited plist; still say it is there
             print(f"{plist}: installed, unreadable")
             return 0
-        which = ("installed" if Path(home) == HOME.absolute()
+        which = (f"installed for {home}" if Path(home) == HOME.absolute()
                  else f"installed for another CCPOOL_HOME: {home}")
         print(f"{plist}: {which}, ping at {at or 'no times'}")
         return 0

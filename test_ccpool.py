@@ -520,7 +520,7 @@ def main():
             ok = False
         shown = ccpool("schedule", home="relhome", api=api, cwd=rel)
         check("schedule writes an absolute home",
-              ok and ": installed, ping at 05:01" in shown.stdout
+              ok and f": installed for {env_home}, ping at 05:01" in shown.stdout
               and "another CCPOOL_HOME" not in shown.stdout,
               (r.returncode, env_home, out, shown.stdout))
         plist.unlink(missing_ok=True)
