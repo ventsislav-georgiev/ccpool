@@ -28,6 +28,10 @@ HERE = Path(__file__).resolve().parent
 FAILURES = []
 USAGE = {}          # token-substring -> percent for five_hour
 HITS = {"usage": 0}
+SEEN = {}           # token -> requests the stub received, dropped ones too
+DROP = {"n": 0}     # close the next n connections with no reply: the network is down
+SENT = {}           # the last 5h reset the stub sent, for the ping's printed window end
+SANDBOX = {}        # "home": temp HOME with a stub launchctl, set in main()
 
 
 def check(name, cond, detail=""):
@@ -46,12 +50,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         auth = self.headers.get("Authorization", "")
+        token = auth.removeprefix("Bearer ")
+        SEEN[token] = SEEN.get(token, 0) + 1
+        if DROP["n"]:
+            # No status line at all: urllib raises an OSError, as when the
+            # network is not back yet after a wake.
+            DROP["n"] -= 1
+            self.close_connection = True
+            return
+        if "dead" in token:
+            # A revoked token: a 401 with no rate-limit headers.
+            body = b'{"type":"error"}'
+            self.send_response(401)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         util = 0.10
         for frag, p in USAGE.items():
             if frag in auth:
                 util = p
         HITS["usage"] += 1
         reset = int(time.time()) + 3600
+        SENT["reset"] = reset
         body = b'{"type":"message","content":[]}'
         self.send_response(200)
         for k, v in {
@@ -68,6 +89,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "representative-claim": "five_hour",
             "status": "rejected" if util >= 0.98 else "allowed",
         }.items():
+            if "no5h" in token and k.startswith("5h-"):
+                continue        # an account that reports no 5h window
             self.send_header(f"anthropic-ratelimit-unified-{k}", v)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(body)))
@@ -81,6 +104,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 def ccpool(*args, home=None, api=None, stdin=None, claude=None):
     env = dict(os.environ)
     env["CCPOOL_HOME"] = str(home)
+    # Every call gets a throwaway HOME and a stub launchctl first on PATH, so
+    # no check can reach the real launchd or the user's ~/Library.
+    env["HOME"] = str(SANDBOX["home"])
+    env["PATH"] = f"{SANDBOX['home'] / 'bin'}{os.pathsep}{env.get('PATH', '')}"
     env["CCPOOL_CLAUDE"] = claude or f"{sys.executable} {HERE / 'fake_claude.py'}"
     if api:
         env["CCPOOL_PROBE_BASE"] = api
@@ -106,6 +133,11 @@ def main():
 
     d = Path(tempfile.mkdtemp())
     home = d / "home"
+    SANDBOX["home"] = d / "user"
+    (SANDBOX["home"] / "bin").mkdir(parents=True)
+    launchctl = SANDBOX["home"] / "bin" / "launchctl"
+    launchctl.write_text(f'#!/bin/sh\necho "$@" >> "{SANDBOX["home"]}/launchctl.log"\n')
+    launchctl.chmod(0o755)
     try:
         print("\nSetup")
         add(home, "alpha", "tok-quota-alpha", api)
@@ -256,6 +288,75 @@ def main():
         r = ccpool("run", "--", "-p", "hi", "--model", "opus", home=home7, api=api)
         check("and an Opus request still runs on it",
               "ran under tok-ok-s-ok" in r.stdout, r.stdout[-300:])
+
+        print("\n`status` cost stays one request per account")
+        home9 = d / "home9"
+        add(home9, "work", "tok-ok-work9", api)
+        add(home9, "personal", "tok-dead-personal9", api)
+        SEEN.clear()
+        ccpool("status", home=home9, api=api)
+        check("status sends one request per account",
+              SEEN == {"tok-ok-work9": 1, "tok-dead-personal9": 1}, SEEN)
+
+        print("\n`ping` opens each window and says when it ends")
+        home10 = d / "home10"
+        add(home10, "work", "tok-ok-work10", api)
+        SEEN.clear(); DROP["n"] = 1
+        t0 = time.time()
+        r = ccpool("ping", home=home10, api=api)
+        took = time.time() - t0
+        end = time.strftime("%a %H:%M", time.localtime(SENT.get("reset", 0)))
+        check("ping retries after a dropped connection",
+              r.returncode == 0 and took >= 1
+              and re.search(rf"^\w{{3}} \d\d:\d\d:\d\d work: 5h window ends {end}$",
+                            r.stdout, re.M)
+              and SEEN == {"tok-ok-work10": 2} and DROP["n"] == 0,
+              (r.returncode, round(took, 1), r.stdout, r.stderr[-300:], SEEN))
+
+        home11 = d / "home11"                  # a dead token next to a live one
+        add(home11, "work", "tok-ok-work11", api)
+        add(home11, "personal", "tok-dead-personal11", api)
+        home12 = d / "home12"                  # dead tokens only
+        add(home12, "work", "tok-dead-work12", api)
+        add(home12, "personal", "tok-dead-personal12", api)
+        home13 = d / "home13"                  # an answer with no 5h window
+        add(home13, "work", "tok-no5h-work13", api)
+        add(home13, "personal", "tok-ok-personal13", api)
+        SEEN.clear()
+        mixed = ccpool("ping", home=home11, api=api)
+        dead = ccpool("ping", home=home12, api=api)
+        no5h = ccpool("ping", home=home13, api=api)
+        empty = ccpool("ping", home=d / "home14", api=api)
+        parts = {
+            "dead next to live": mixed.returncode == 0
+            and "personal: no answer" in mixed.stdout
+            and "work: 5h window ends" in mixed.stdout
+            and SEEN.get("tok-dead-personal11") == 1,
+            "dead only": dead.returncode == 1
+            and SEEN.get("tok-dead-work12") == 4 and SEEN.get("tok-dead-personal12") == 4
+            and "work: no answer" in dead.stdout and "personal: no answer" in dead.stdout,
+            "no 5h window": no5h.returncode == 0
+            and "work: no 5h window" in no5h.stdout
+            and "personal: 5h window ends" in no5h.stdout
+            and SEEN.get("tok-no5h-work13") == 1,
+            "empty pool": empty.returncode == 0 and empty.stdout.strip() == "no accounts",
+        }
+        check("ping stops on a dead token", all(parts.values()),
+              (parts, SEEN, mixed.stdout, dead.stdout, no5h.stdout, empty.stdout))
+
+        home15 = d / "home15"
+        add(home15, "work", "tok-quota-work15", api)
+        add(home15, "personal", "tok-ok-personal15", api)
+        USAGE.clear(); USAGE["tok-quota-work15"] = 0.995
+        r = ccpool("ping", home=home15, api=api)
+        st = home15 / "state.json"
+        cd = json.loads(st.read_text()).get("accounts", {}) if st.exists() else {}
+        check("ping records what status records",
+              re.search(r"work: 5h window ends .* \[benched: 5h\]$", r.stdout, re.M)
+              and "five_hour" in cd.get("work", {}).get("cooldown", {})
+              and not cd.get("personal", {}).get("cooldown")
+              and "five_hour" in cd.get("personal", {}).get("reset", {}),
+              (r.stdout, cd))
     finally:
         srv.shutdown()
         shutil.rmtree(d, ignore_errors=True)

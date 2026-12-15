@@ -529,6 +529,18 @@ def total_cells(live: list[dict]) -> list[str]:
     return cells
 
 
+def note_probe(name: str, limits: dict[str, dict]) -> dict[str, int]:
+    """The probe already paid for this answer -- record it, so an account that
+    is known to be full never costs a rejected request to discover. Returns the
+    claims it benched. `status` and `ping` share it: same side effects, one
+    place."""
+    spent = exhausted_claims(limits)
+    for claim, reset in spent.items():
+        bench(name, claim, reset)
+    record_resets(name, limits)
+    return spent
+
+
 def cmd_status(_args) -> int:
     """Probe every account. Costs one tiny completion per account, against that
     account's own quota -- so this is a command you run, never a poll."""
@@ -556,11 +568,7 @@ def cmd_status(_args) -> int:
                              + reset)
             except (TypeError, ValueError):
                 parts.append(f"{label}:{row.get('status', '?')}{reset}")
-        # The probe already paid for this answer -- record it, so an account
-        # that is known to be full never costs a rejected request to discover.
-        spent = exhausted_claims(limits)
-        for claim, reset in spent.items():
-            bench(name, claim, reset)
+        spent = note_probe(name, limits)
         # A hold (or a long Retry-After bench) is a cooldown the probe cannot
         # rediscover -- the quota reads healthy. Without this the account looks
         # available while the picker is skipping it.
@@ -584,7 +592,6 @@ def cmd_status(_args) -> int:
         gone = [t for c, t in out.items() if c in SHARED]
         key = (1, min(gone)) if gone else (0, 0)
         rows.append((name, parts, tail, key))
-        record_resets(name, limits)
         live.append({"util": utils(limits), "reset": resets(limits),
                      "spent": out})
 
@@ -606,6 +613,51 @@ def cmd_status(_args) -> int:
         print(f"  {name:<{namew}}  {cells}{'  ' + tail if tail else ''}"
               .rstrip())
     return 0
+
+
+def cmd_ping(_args) -> int:
+    """Send every account the `status` probe, so its 5-hour window starts now
+    rather than at the first message of the day. Meant to run at set times.
+
+    Retries only while no account answered: a ping at wake time can beat the
+    network back, but once anything answers the network is up, and an account
+    that still says nothing has a dead token -- another try would not change
+    that. So a dead token costs one request, and a pool that never answers
+    costs 1 + len(BACKOFF) per account."""
+    from ccpool_proxy import BACKOFF    # the only retry spacing in the repo
+    accts = accounts()
+    if not accts:
+        print("no accounts")
+        return 0
+    answered = set()
+    for wait in (0, *BACKOFF):
+        if answered:
+            break
+        time.sleep(wait)
+        for name, rec in accts.items():
+            # Like status, a held or benched account is probed too: the probe
+            # is what tells when its window ends.
+            limits = probe_limits(rec.get("token", ""), quiet=True)
+            if limits is None:
+                continue
+            answered.add(name)
+            spent = note_probe(name, limits)
+            r = resets(limits).get("five_hour")
+            if r is None:
+                print(f"{name}: no 5h window", flush=True)
+                continue
+            # Seconds on the ping time: the window end is rounded to 10 minutes,
+            # so the log shows where in that span the ping ran.
+            tail = (f" [benched: {','.join(LABEL.get(c, c) for c in sorted(spent))}]"
+                    if spent else "")
+            print(f"{time.strftime('%a %H:%M:%S')} {name}: 5h window ends "
+                  f"{time.strftime('%a %H:%M', time.localtime(r))}{tail}", flush=True)
+    # Unlike status, a silent account gets a line: probes are not in
+    # usage.jsonl, so this output is the only record that a ping ran.
+    for name in accts:
+        if name not in answered:
+            print(f"{name}: no answer")
+    return 0 if answered else 1
 
 
 def cmd_clear(args) -> int:
@@ -845,6 +897,9 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("status", help="probe every account's real quota (costs a call each)")
     p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("ping", help="start every account's 5h window now (costs a call each)")
+    p.set_defaults(fn=cmd_ping)
 
     p = sub.add_parser("rm", help="forget an account")
     p.add_argument("name"); p.set_defaults(fn=cmd_rm)
