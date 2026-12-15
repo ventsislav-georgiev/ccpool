@@ -695,7 +695,7 @@ def cmd_schedule(args) -> int:
         except Exception:       # a hand-edited plist; still say it is there
             print(f"{plist}: installed, unreadable")
             return 0
-        which = ("installed" if Path(home) == HOME
+        which = ("installed" if Path(home) == HOME.absolute()
                  else f"installed for another CCPOOL_HOME: {home}")
         print(f"{plist}: {which}, ping at {at or 'no times'}")
         return 0
@@ -730,7 +730,7 @@ def cmd_schedule(args) -> int:
     v["schedule"] = times
     write_atomic(VAULT, v)
 
-    log = str(HOME / "ping.log")
+    log = str(HOME.absolute() / "ping.log")
     plist.parent.mkdir(parents=True, exist_ok=True)
     plist.write_bytes(plistlib.dumps({
         "Label": "ccpool.ping",
@@ -741,9 +741,11 @@ def cmd_schedule(args) -> int:
         "StartCalendarInterval": [{"Hour": int(t[:2]), "Minute": int(t[3:])}
                                   for t in times],
         # launchd starts a job with a bare environment; without these a custom
-        # CCPOOL_HOME would ping a different vault.
-        "EnvironmentVariables": {k: val for k, val in os.environ.items()
-                                 if k.startswith("CCPOOL_")},
+        # CCPOOL_HOME would ping a different vault. The home is always absolute:
+        # launchd starts the job in `/`, so a relative home would point at `/<rel>`.
+        "EnvironmentVariables": {
+            **{k: val for k, val in os.environ.items() if k.startswith("CCPOOL_")},
+            "CCPOOL_HOME": str(HOME.absolute())},
         "StandardOutPath": log,
         "StandardErrorPath": log,
     }))

@@ -102,7 +102,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def ccpool(*args, home=None, api=None, stdin=None, claude=None):
+def ccpool(*args, home=None, api=None, stdin=None, claude=None, cwd=None):
     env = dict(os.environ)
     env["CCPOOL_HOME"] = str(home)
     # Every call gets a throwaway HOME and a stub launchctl first on PATH, so
@@ -115,11 +115,11 @@ def ccpool(*args, home=None, api=None, stdin=None, claude=None):
     # fake_claude is a script, so CCPOOL_CLAUDE needs to be argv-splittable
     env["CCPOOL_CLAUDE"] = str(HERE / "fake_claude_sh")
     return subprocess.run([sys.executable, str(HERE / "ccpool.py"), *args],
-                          env=env, input=stdin, capture_output=True, text=True)
+                          env=env, input=stdin, capture_output=True, text=True, cwd=cwd)
 
 
-def add(home, name, token, api):
-    return ccpool("add", name, home=home, api=api, stdin=token)
+def add(home, name, token, api, cwd=None):
+    return ccpool("add", name, home=home, api=api, stdin=token, cwd=cwd)
 
 
 def main():
@@ -501,6 +501,28 @@ def main():
               and v.get("schedule") == ["05:01"],
               (r.returncode, r.stderr[-400:], v.get("schedule")))
         flag.unlink()
+        plist.unlink(missing_ok=True)
+
+        # launchd starts the job in `/`: a relative home must be written absolute.
+        rel = d / "relcwd"
+        rel.mkdir()
+        add("relhome", "work", "tok-ok-work24", api, cwd=rel)
+        r = ccpool("schedule", "05:01", home="relhome", api=api, cwd=rel)
+        try:
+            pl = plistlib.loads(plist.read_bytes())
+            env_home = pl["EnvironmentVariables"]["CCPOOL_HOME"]
+            out = pl["StandardOutPath"]
+            ok = (Path(env_home).is_absolute() and Path(out).is_absolute()
+                  and Path(env_home).resolve() == (rel / "relhome").resolve()
+                  and Path(out).resolve() == (rel / "relhome" / "ping.log").resolve())
+        except Exception as e:
+            env_home = out = repr(e)
+            ok = False
+        shown = ccpool("schedule", home="relhome", api=api, cwd=rel)
+        check("schedule writes an absolute home",
+              ok and ": installed, ping at 05:01" in shown.stdout
+              and "another CCPOOL_HOME" not in shown.stdout,
+              (r.returncode, env_home, out, shown.stdout))
         plist.unlink(missing_ok=True)
     finally:
         srv.shutdown()
