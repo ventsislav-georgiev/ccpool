@@ -76,7 +76,41 @@ does not.
 
 Other commands: `restart` (fresh proxy on the same port, so it runs current
 code; open sessions carry on), `status` (probe real quota, costs one call per
-account), `hold` (pull an account out of rotation), `clear` (undo a bench), `rm`.
+account), `ping` and `schedule` (below), `hold` (pull an account out of
+rotation), `clear` (undo a bench), `rm`.
+
+`ccpool ping` sends every account the same one-token probe as `status`. It
+retries after 1, 2 and 4 s, and only while no account answers. It prints one
+line per account with when its 5-hour window ends:
+
+```
+Tue 05:01:03 work: 5h window ends Tue 10:00
+```
+
+The 5-hour window starts at an account's first message, and window ends are
+rounded down to 10 minutes. So a ping at 05:01 opens a window that ends 10:00.
+
+`ccpool schedule` runs the ping at fixed times, every day:
+
+```sh
+ccpool schedule 05:01 10:01 15:01     # windows end 10:00, 15:00, 20:00
+ccpool schedule                       # show the stored times and whether the job is installed
+ccpool schedule off                   # remove the job
+```
+
+A time at minute 00 gets a warning that suggests `HH:01`. A ping at exactly
+`HH:00` can land just before the old window ends and open nothing. Each time
+costs one tiny request per account: 4 accounts x 3 times is 12 a day.
+
+The times are stored in `vault.json` under the top-level key `schedule`. ccpool
+writes the launchd plist `~/Library/LaunchAgents/ccpool.ping.plist` from them.
+The job runs `ccpool ping` and exits. Nothing stays running. macOS only.
+
+A Mac that is asleep at a scheduled time runs the missed ping once at wake.
+launchd merges missed times. The window then starts at wake.
+
+After a move or a brew upgrade, run `ccpool schedule <times>` again. Run
+`ccpool schedule off` before `brew uninstall` or before you delete the clone.
 
 ## How the proxy places sessions
 
@@ -148,6 +182,7 @@ All under `CCPOOL_HOME`:
 | `vault.json` | tokens, 0600 |
 | `state.json` | holds, window rollovers, session placements |
 | `proxy.log` | the proxy's output: rotations, holds, throttles |
+| `ping.log` | one line per account per scheduled ping. The job's stdout and stderr |
 | `usage.jsonl` | one JSON line per response the proxy relays: account, model, session, every limit's utilization and reset, and the response's token usage. Read off the stream without touching it. About 10 MB a day, not rotated. |
 
 ## Environment
