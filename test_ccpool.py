@@ -323,10 +323,13 @@ def main():
         home13 = d / "home13"                  # an answer with no 5h window
         add(home13, "work", "tok-no5h-work13", api)
         add(home13, "personal", "tok-ok-personal13", api)
+        home21 = d / "home21"                  # only an answer with no 5h window
+        add(home21, "work", "tok-no5h-work21", api)
         SEEN.clear()
         mixed = ccpool("ping", home=home11, api=api)
         dead = ccpool("ping", home=home12, api=api)
         no5h = ccpool("ping", home=home13, api=api)
+        no5h_only = ccpool("ping", home=home21, api=api)
         empty = ccpool("ping", home=d / "home14", api=api)
         parts = {
             "dead next to live": mixed.returncode == 0
@@ -339,7 +342,9 @@ def main():
             "no 5h window": no5h.returncode == 0
             and "work: no 5h window" in no5h.stdout
             and "personal: 5h window ends" in no5h.stdout
-            and SEEN.get("tok-no5h-work13") == 1,
+            and SEEN.get("tok-no5h-work13") == 1
+            # Alone in the pool it must still count as an answer: no retry.
+            and no5h_only.returncode == 0 and SEEN.get("tok-no5h-work21") == 1,
             "empty pool": empty.returncode == 0 and empty.stdout.strip() == "no accounts",
         }
         check("ping stops on a dead token", all(parts.values()),
