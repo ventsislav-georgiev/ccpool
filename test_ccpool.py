@@ -137,7 +137,11 @@ def main():
     SANDBOX["home"] = d / "user"
     (SANDBOX["home"] / "bin").mkdir(parents=True)
     launchctl = SANDBOX["home"] / "bin" / "launchctl"
-    launchctl.write_text(f'#!/bin/sh\necho "$@" >> "{SANDBOX["home"]}/launchctl.log"\n')
+    # A flag file makes `bootstrap` fail, as launchd does on a bad plist.
+    launchctl.write_text(
+        f'#!/bin/sh\necho "$@" >> "{SANDBOX["home"]}/launchctl.log"\n'
+        f'if [ "$1" = bootstrap ] && [ -e "{SANDBOX["home"]}/fail-bootstrap" ]; then\n'
+        f'  echo "Bootstrap failed: 5: Input/output error" >&2; exit 5\nfi\n')
     launchctl.chmod(0o755)
     try:
         print("\nSetup")
@@ -349,6 +353,11 @@ def main():
         }
         check("ping stops on a dead token", all(parts.values()),
               (parts, SEEN, mixed.stdout, dead.stdout, no5h.stdout, empty.stdout))
+        lines = [ln for r in (mixed, dead, no5h) for ln in r.stdout.splitlines() if ln]
+        check("ping lines carry a time",
+              len(lines) == 6
+              and all(re.match(r"^\w{3} \d\d:\d\d:\d\d ", ln) for ln in lines),
+              lines)
 
         home15 = d / "home15"
         add(home15, "work", "tok-quota-work15", api)
@@ -465,6 +474,33 @@ def main():
         r = ccpool("schedule", "05:01", home=home20, api=api)
         check("schedule sends no request", r.returncode == 0 and SEEN == {},
               (r.returncode, r.stderr[-300:], SEEN))
+        plist.unlink(missing_ok=True)
+
+        # The plist says what runs, even when another CCPOOL_HOME wrote it.
+        home22 = d / "home22"
+        add(home22, "personal", "tok-ok-personal22", api)
+        ccpool("schedule", "05:01", "10:01", home=home16, api=api)
+        ccpool("schedule", "22:01", home=home22, api=api)
+        shown = ccpool("schedule", home=home16, api=api)
+        check("schedule show reports the installed job",
+              shown.returncode == 0 and "22:01" in shown.stdout
+              and f"another CCPOOL_HOME: {home22}" in shown.stdout
+              and "05:01 10:01, every day" in shown.stdout,
+              (shown.returncode, shown.stdout))
+        plist.unlink(missing_ok=True)
+
+        home23 = d / "home23"
+        add(home23, "work", "tok-ok-work23", api)
+        flag = SANDBOX["home"] / "fail-bootstrap"
+        flag.touch()
+        r = ccpool("schedule", "05:01", home=home23, api=api)
+        v = json.loads((home23 / "vault.json").read_text())
+        check("schedule reports a failed bootstrap",
+              r.returncode == 1 and "Bootstrap failed: 5" in r.stderr
+              and "next login" in r.stderr and "ccpool schedule 05:01" in r.stderr
+              and v.get("schedule") == ["05:01"],
+              (r.returncode, r.stderr[-400:], v.get("schedule")))
+        flag.unlink()
         plist.unlink(missing_ok=True)
     finally:
         srv.shutdown()

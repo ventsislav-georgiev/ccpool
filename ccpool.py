@@ -630,12 +630,16 @@ def cmd_ping(_args) -> int:
     if not accts:
         print("no accounts")
         return 0
-    answered = set()
+    answered, tried = set(), {}
     for wait in (0, *BACKOFF):
         if answered:
             break
         time.sleep(wait)
         for name, rec in accts.items():
+            # Taken before the probe: that is when the window starts. Seconds,
+            # because the window end is rounded to 10 minutes, so the log shows
+            # where in that span the ping ran.
+            tried[name] = time.strftime("%a %H:%M:%S")
             # Like status, a held or benched account is probed too: the probe
             # is what tells when its window ends.
             limits = probe_limits(rec.get("token", ""), quiet=True)
@@ -645,19 +649,17 @@ def cmd_ping(_args) -> int:
             spent = note_probe(name, limits)
             r = resets(limits).get("five_hour")
             if r is None:
-                print(f"{name}: no 5h window", flush=True)
+                print(f"{tried[name]} {name}: no 5h window", flush=True)
                 continue
-            # Seconds on the ping time: the window end is rounded to 10 minutes,
-            # so the log shows where in that span the ping ran.
             tail = (f" [benched: {','.join(LABEL.get(c, c) for c in sorted(spent))}]"
                     if spent else "")
-            print(f"{time.strftime('%a %H:%M:%S')} {name}: 5h window ends "
+            print(f"{tried[name]} {name}: 5h window ends "
                   f"{time.strftime('%a %H:%M', time.localtime(r))}{tail}", flush=True)
     # Unlike status, a silent account gets a line: probes are not in
     # usage.jsonl, so this output is the only record that a ping ran.
     for name in accts:
         if name not in answered:
-            print(f"{name}: no answer")
+            print(f"{tried[name]} {name}: no answer")
     return 0 if answered else 1
 
 
@@ -679,7 +681,23 @@ def cmd_schedule(args) -> int:
     if not times:
         stored = load(VAULT).get("schedule")
         print(f"{' '.join(stored) if stored else 'no times stored'}, every day")
-        print(f"{plist}: {'installed' if plist.exists() else 'not installed'}")
+        if not plist.exists():
+            print(f"{plist}: not installed")
+            return 0
+        # The plist, not the vault, says what runs: another CCPOOL_HOME may
+        # have written it since.
+        try:
+            pl = plistlib.loads(plist.read_bytes())
+            at = " ".join(f"{c['Hour']:02d}:{c['Minute']:02d}"
+                          for c in pl.get("StartCalendarInterval", []))
+            home = pl.get("EnvironmentVariables", {}).get(
+                "CCPOOL_HOME", str(Path.home() / ".ccpool"))
+        except Exception:       # a hand-edited plist; still say it is there
+            print(f"{plist}: installed, unreadable")
+            return 0
+        which = ("installed" if Path(home) == HOME
+                 else f"installed for another CCPOOL_HOME: {home}")
+        print(f"{plist}: {which}, ping at {at or 'no times'}")
         return 0
     if times == ["off"]:
         # Not loaded is fine: the point is that it is not loaded afterwards.
@@ -736,8 +754,9 @@ def cmd_schedule(args) -> int:
                        capture_output=True, text=True)
     if r.returncode:
         print(r.stderr.strip(), file=sys.stderr)
-        print(f"ccpool: times stored in {VAULT}, but launchd did not load {plist}",
-              file=sys.stderr)
+        print(f"ccpool: times stored in {VAULT}, but launchd did not load {plist}. "
+              f"It loads at the next login, or after `ccpool schedule "
+              f"{' '.join(times)}` again", file=sys.stderr)
         return 1
     print(f"ccpool: ping at {' '.join(times)} every day, log in {log}",
           file=sys.stderr)
