@@ -39,6 +39,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -660,6 +661,89 @@ def cmd_ping(_args) -> int:
     return 0 if answered else 1
 
 
+def cmd_schedule(args) -> int:
+    """Run `ccpool ping` every day at the given clock times, through one
+    launchd job, so each 5-hour window starts on the clock.
+
+    The times go into the vault under `schedule`, the user's record of them,
+    shown back by `ccpool schedule`. Nothing reads that key at run time: the
+    plist is the truth for "a job is installed", which is why `off` removes a
+    plist even when the key is gone."""
+    import plistlib
+    if sys.platform != "darwin":
+        print("ccpool: schedule needs macOS launchd", file=sys.stderr)
+        return 2
+    plist = Path.home() / "Library" / "LaunchAgents" / "ccpool.ping.plist"
+    domain = f"gui/{os.getuid()}"
+    times = args.times
+    if not times:
+        stored = load(VAULT).get("schedule")
+        print(f"{' '.join(stored) if stored else 'no times stored'}, every day")
+        print(f"{plist}: {'installed' if plist.exists() else 'not installed'}")
+        return 0
+    if times == ["off"]:
+        # Not loaded is fine: the point is that it is not loaded afterwards.
+        subprocess.run(["launchctl", "bootout", f"{domain}/ccpool.ping"],
+                       capture_output=True)
+        had_plist = plist.exists()
+        plist.unlink(missing_ok=True)
+        v = load(VAULT)
+        had_key = "schedule" in v
+        if had_key:
+            v.pop("schedule")
+            write_atomic(VAULT, v)
+        print("schedule off" if had_key or had_plist else "no schedule")
+        return 0
+    bad = [t for t in times if not re.fullmatch(r"([01][0-9]|2[0-3]):[0-5][0-9]", t)]
+    if bad:
+        print(f"ccpool: {' '.join(bad)}: each time must be HH:MM (00:00-23:59), "
+              f"or `off` alone", file=sys.stderr)
+        return 2
+    v = load(VAULT)
+    # load() reads a corrupt vault as {}; writing that back deletes every token.
+    if not v.get("accounts"):
+        print("ccpool: no accounts. `ccpool add <name>` first.", file=sys.stderr)
+        return 2
+    times = sorted(set(times))
+    for t in times:
+        if t.endswith(":00"):
+            print(f"ccpool: warning: a ping at {t} can land just before the old "
+                  f"window ends and open nothing; {t[:3]}01 is safer", file=sys.stderr)
+    v["schedule"] = times
+    write_atomic(VAULT, v)
+
+    log = str(HOME / "ping.log")
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    plist.write_bytes(plistlib.dumps({
+        "Label": "ccpool.ping",
+        # abspath, not resolve(): a brew symlink must stay a symlink, because
+        # a brew upgrade deletes the versioned Cellar folder it points into.
+        "ProgramArguments": [sys.executable, os.path.abspath(sys.argv[0]), "ping"],
+        # No Weekday key: launchd reads a missing key as a wildcard, so every day.
+        "StartCalendarInterval": [{"Hour": int(t[:2]), "Minute": int(t[3:])}
+                                  for t in times],
+        # launchd starts a job with a bare environment; without these a custom
+        # CCPOOL_HOME would ping a different vault.
+        "EnvironmentVariables": {k: val for k, val in os.environ.items()
+                                 if k.startswith("CCPOOL_")},
+        "StandardOutPath": log,
+        "StandardErrorPath": log,
+    }))
+    # bootstrap refuses a label that is already loaded, so unload it first.
+    subprocess.run(["launchctl", "bootout", f"{domain}/ccpool.ping"],
+                   capture_output=True)
+    r = subprocess.run(["launchctl", "bootstrap", domain, str(plist)],
+                       capture_output=True, text=True)
+    if r.returncode:
+        print(r.stderr.strip(), file=sys.stderr)
+        print(f"ccpool: times stored in {VAULT}, but launchd did not load {plist}",
+              file=sys.stderr)
+        return 1
+    print(f"ccpool: ping at {' '.join(times)} every day, log in {log}",
+          file=sys.stderr)
+    return 0
+
+
 def cmd_clear(args) -> int:
     st = load(STATE)
     if args.name == "all":
@@ -900,6 +984,11 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("ping", help="start every account's 5h window now (costs a call each)")
     p.set_defaults(fn=cmd_ping)
+
+    p = sub.add_parser("schedule", help="run `ping` every day at these times "
+                                        "(macOS launchd); `off` removes it")
+    p.add_argument("times", nargs="*", metavar="HH:MM")
+    p.set_defaults(fn=cmd_schedule)
 
     p = sub.add_parser("rm", help="forget an account")
     p.add_argument("name"); p.set_defaults(fn=cmd_rm)

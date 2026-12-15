@@ -14,6 +14,7 @@ Anything that gets one right by ignoring the other is not a fix.
 import http.server
 import json
 import os
+import plistlib
 import re
 import shutil
 import stat
@@ -357,6 +358,109 @@ def main():
               and not cd.get("personal", {}).get("cooldown")
               and "five_hour" in cd.get("personal", {}).get("reset", {}),
               (r.stdout, cd))
+
+        print("\n`schedule` stores the times and installs one launchd job")
+        plist = SANDBOX["home"] / "Library" / "LaunchAgents" / "ccpool.ping.plist"
+        calls = SANDBOX["home"] / "launchctl.log"
+        job = f"gui/{os.getuid()}"
+
+        def launchctl_calls():
+            return calls.read_text().splitlines() if calls.exists() else []
+
+        home16 = d / "home16"
+        add(home16, "work", "tok-ok-work16", api)
+        add(home16, "personal", "tok-ok-personal16", api)
+        vault16 = home16 / "vault.json"
+        before = vault16.read_bytes()
+        calls.unlink(missing_ok=True)
+        # Out of order and with a repeat: stored sorted, once each.
+        r = ccpool("schedule", "15:01", "05:01", "10:01", "05:01", home=home16, api=api)
+        v = json.loads(vault16.read_text())
+        pl = plistlib.loads(plist.read_bytes()) if plist.exists() else {}
+        cal = pl.get("StartCalendarInterval", [])
+        args = pl.get("ProgramArguments", [])
+        env = pl.get("EnvironmentVariables", {})
+        log = str(home16 / "ping.log")
+        shown = ccpool("schedule", home=home16, api=api)
+        parts = {
+            "exit 0": r.returncode == 0,
+            "vault key": v.get("schedule") == ["05:01", "10:01", "15:01"],
+            "label": pl.get("Label") == "ccpool.ping",
+            # launchd ignores a string Hour or Minute, and a Weekday key would
+            # limit the job to one day of the week.
+            "calendar": cal == [{"Hour": 5, "Minute": 1}, {"Hour": 10, "Minute": 1},
+                                {"Hour": 15, "Minute": 1}]
+            and all(type(c["Hour"]) is int and type(c["Minute"]) is int for c in cal),
+            "runs ping": args[-1:] == ["ping"] and args[1:2] == [str(HERE / "ccpool.py")],
+            "env": env.get("CCPOOL_HOME") == str(home16),
+            "log": pl.get("StandardOutPath") == log and pl.get("StandardErrorPath") == log,
+            "launchctl": launchctl_calls() == [f"bootout {job}/ccpool.ping",
+                                               f"bootstrap {job} {plist}"],
+            "shown": shown.returncode == 0 and "05:01 10:01 15:01" in shown.stdout
+            and "every day" in shown.stdout and "installed" in shown.stdout
+            and "not installed" not in shown.stdout and len(launchctl_calls()) == 2,
+        }
+        check("schedule writes vault key and plist", all(parts.values()),
+              (parts, r.returncode, r.stderr[-300:], v.get("schedule"), pl,
+               launchctl_calls(), shown.stdout))
+
+        mode = stat.S_IMODE(vault16.stat().st_mode)
+        kept = json.loads(vault16.read_text())["accounts"] == json.loads(before)["accounts"]
+        calls.unlink(missing_ok=True)
+        off = ccpool("schedule", "off", home=home16, api=api)
+        check("schedule keeps accounts byte-identical",
+              kept and mode == 0o600
+              and off.returncode == 0 and vault16.read_bytes() == before
+              and stat.S_IMODE(vault16.stat().st_mode) == 0o600
+              and not plist.exists()
+              and launchctl_calls() == [f"bootout {job}/ccpool.ping"],
+              (kept, oct(mode), off.returncode, off.stdout, off.stderr[-300:],
+               plist.exists(), launchctl_calls()))
+
+        home17 = d / "home17"
+        add(home17, "work", "tok-ok-work17", api)
+        vault17 = home17 / "vault.json"
+        before = vault17.read_bytes()
+        calls.unlink(missing_ok=True)
+        bad = [ccpool("schedule", t, home=home17, api=api) for t in ("25:00", "5:01")]
+        empty = ccpool("schedule", "05:01", home=d / "home18", api=api)
+        parts = {
+            "bad times": all(b.returncode == 2 and "HH:MM" in b.stderr for b in bad)
+            and vault17.read_bytes() == before,
+            "empty pool": empty.returncode == 2 and "no accounts" in empty.stderr
+            and not (d / "home18" / "vault.json").exists(),
+            "nothing installed": not plist.exists() and not launchctl_calls(),
+        }
+        warn = ccpool("schedule", "05:00", home=home17, api=api)
+        parts["HH:00 warns"] = warn.returncode == 0 and "05:01" in warn.stderr
+        check("schedule rejects bad input", all(parts.values()),
+              (parts, [(b.returncode, b.stderr) for b in bad], empty.returncode,
+               empty.stderr, warn.returncode, warn.stderr, launchctl_calls()))
+        plist.unlink(missing_ok=True)
+
+        # A plist left by another CCPOOL_HOME, or by a deleted ~/.ccpool.
+        home19 = d / "home19"
+        add(home19, "work", "tok-ok-work19", api)
+        plist.parent.mkdir(parents=True, exist_ok=True)
+        plist.write_bytes(plistlib.dumps({"Label": "ccpool.ping"}))
+        calls.unlink(missing_ok=True)
+        stray = ccpool("schedule", "off", home=home19, api=api)
+        again = ccpool("schedule", "off", home=home19, api=api)
+        check("schedule off removes a plist with no key",
+              stray.returncode == 0 and stray.stdout.strip() == "schedule off"
+              and not plist.exists()
+              and launchctl_calls()[:1] == [f"bootout {job}/ccpool.ping"]
+              and again.returncode == 0 and again.stdout.strip() == "no schedule",
+              (stray.returncode, stray.stdout, again.returncode, again.stdout,
+               plist.exists(), launchctl_calls()))
+
+        home20 = d / "home20"
+        add(home20, "work", "tok-ok-work20", api)
+        SEEN.clear()
+        r = ccpool("schedule", "05:01", home=home20, api=api)
+        check("schedule sends no request", r.returncode == 0 and SEEN == {},
+              (r.returncode, r.stderr[-300:], SEEN))
+        plist.unlink(missing_ok=True)
     finally:
         srv.shutdown()
         shutil.rmtree(d, ignore_errors=True)
