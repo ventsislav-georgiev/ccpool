@@ -39,6 +39,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -529,6 +530,18 @@ def total_cells(live: list[dict]) -> list[str]:
     return cells
 
 
+def note_probe(name: str, limits: dict[str, dict]) -> dict[str, int]:
+    """The probe already paid for this answer -- record it, so an account that
+    is known to be full never costs a rejected request to discover. Returns the
+    claims it benched. `status` and `ping` share it: same side effects, one
+    place."""
+    spent = exhausted_claims(limits)
+    for claim, reset in spent.items():
+        bench(name, claim, reset)
+    record_resets(name, limits)
+    return spent
+
+
 def cmd_status(_args) -> int:
     """Probe every account. Costs one tiny completion per account, against that
     account's own quota -- so this is a command you run, never a poll."""
@@ -556,11 +569,7 @@ def cmd_status(_args) -> int:
                              + reset)
             except (TypeError, ValueError):
                 parts.append(f"{label}:{row.get('status', '?')}{reset}")
-        # The probe already paid for this answer -- record it, so an account
-        # that is known to be full never costs a rejected request to discover.
-        spent = exhausted_claims(limits)
-        for claim, reset in spent.items():
-            bench(name, claim, reset)
+        spent = note_probe(name, limits)
         # A hold (or a long Retry-After bench) is a cooldown the probe cannot
         # rediscover -- the quota reads healthy. Without this the account looks
         # available while the picker is skipping it.
@@ -584,7 +593,6 @@ def cmd_status(_args) -> int:
         gone = [t for c, t in out.items() if c in SHARED]
         key = (1, min(gone)) if gone else (0, 0)
         rows.append((name, parts, tail, key))
-        record_resets(name, limits)
         live.append({"util": utils(limits), "reset": resets(limits),
                      "spent": out})
 
@@ -605,6 +613,155 @@ def cmd_status(_args) -> int:
         cells = " | ".join(p.ljust(wide[i]) for i, p in enumerate(parts))
         print(f"  {name:<{namew}}  {cells}{'  ' + tail if tail else ''}"
               .rstrip())
+    return 0
+
+
+def cmd_ping(_args) -> int:
+    """Send every account the `status` probe, so its 5-hour window starts now
+    rather than at the first message of the day. Meant to run at set times.
+
+    Retries only while no account answered: a ping at wake time can beat the
+    network back, but once anything answers the network is up, and an account
+    that still says nothing has a dead token -- another try would not change
+    that. So a dead token costs one request, and a pool that never answers
+    costs 1 + len(BACKOFF) per account."""
+    from ccpool_proxy import BACKOFF    # the only retry spacing in the repo
+    accts = accounts()
+    if not accts:
+        print("no accounts")
+        return 0
+    answered, tried = set(), {}
+    for wait in (0, *BACKOFF):
+        if answered:
+            break
+        time.sleep(wait)
+        for name, rec in accts.items():
+            # Taken before the probe: that is when the window starts. Seconds,
+            # because the window end is rounded to 10 minutes, so the log shows
+            # where in that span the ping ran.
+            tried[name] = time.strftime("%a %H:%M:%S")
+            # Like status, a held or benched account is probed too: the probe
+            # is what tells when its window ends.
+            limits = probe_limits(rec.get("token", ""), quiet=True)
+            if limits is None:
+                continue
+            answered.add(name)
+            spent = note_probe(name, limits)
+            r = resets(limits).get("five_hour")
+            if r is None:
+                print(f"{tried[name]} {name}: no 5h window", flush=True)
+                continue
+            tail = (f" [benched: {','.join(LABEL.get(c, c) for c in sorted(spent))}]"
+                    if spent else "")
+            print(f"{tried[name]} {name}: 5h window ends "
+                  f"{time.strftime('%a %H:%M', time.localtime(r))}{tail}", flush=True)
+    # Unlike status, a silent account gets a line: probes are not in
+    # usage.jsonl, so this output is the only record that a ping ran.
+    for name in accts:
+        if name not in answered:
+            print(f"{tried[name]} {name}: no answer")
+    return 0 if answered else 1
+
+
+def cmd_schedule(args) -> int:
+    """Run `ccpool ping` every day at the given clock times, through one
+    launchd job, so each 5-hour window starts on the clock.
+
+    The times go into the vault under `schedule`, the user's record of them,
+    shown back by `ccpool schedule`. Nothing reads that key at run time: the
+    plist is the truth for "a job is installed", which is why `off` removes a
+    plist even when the key is gone."""
+    import plistlib
+    if sys.platform != "darwin":
+        print("ccpool: schedule needs macOS launchd", file=sys.stderr)
+        return 2
+    plist = Path.home() / "Library" / "LaunchAgents" / "ccpool.ping.plist"
+    domain = f"gui/{os.getuid()}"
+    times = args.times
+    if not times:
+        stored = load(VAULT).get("schedule")
+        print(f"{' '.join(stored) if stored else 'no times stored'}, every day")
+        if not plist.exists():
+            print(f"{plist}: not installed")
+            return 0
+        # The plist, not the vault, says what runs: another CCPOOL_HOME may
+        # have written it since.
+        try:
+            pl = plistlib.loads(plist.read_bytes())
+            at = " ".join(f"{c['Hour']:02d}:{c['Minute']:02d}"
+                          for c in pl.get("StartCalendarInterval", []))
+            home = pl.get("EnvironmentVariables", {}).get(
+                "CCPOOL_HOME", str(Path.home() / ".ccpool"))
+        except Exception:       # a hand-edited plist; still say it is there
+            print(f"{plist}: installed, unreadable")
+            return 0
+        which = (f"installed for {home}" if Path(home) == HOME.absolute()
+                 else f"installed for another CCPOOL_HOME: {home}")
+        print(f"{plist}: {which}, ping at {at or 'no times'}")
+        return 0
+    if times == ["off"]:
+        # Not loaded is fine: the point is that it is not loaded afterwards.
+        subprocess.run(["launchctl", "bootout", f"{domain}/ccpool.ping"],
+                       capture_output=True)
+        had_plist = plist.exists()
+        plist.unlink(missing_ok=True)
+        v = load(VAULT)
+        had_key = "schedule" in v
+        if had_key:
+            v.pop("schedule")
+            write_atomic(VAULT, v)
+        print("schedule off" if had_key or had_plist else "no schedule")
+        return 0
+    bad = [t for t in times if not re.fullmatch(r"([01][0-9]|2[0-3]):[0-5][0-9]", t)]
+    if bad:
+        print(f"ccpool: {' '.join(bad)}: each time must be HH:MM (00:00-23:59), "
+              f"or `off` alone", file=sys.stderr)
+        return 2
+    v = load(VAULT)
+    # load() reads a corrupt vault as {}; writing that back deletes every token.
+    if not v.get("accounts"):
+        print("ccpool: no accounts. `ccpool add <name>` first.", file=sys.stderr)
+        return 2
+    times = sorted(set(times))
+    for t in times:
+        if t.endswith(":00"):
+            print(f"ccpool: warning: a ping at {t} can land just before the old "
+                  f"window ends and open nothing; {t[:3]}01 is safer", file=sys.stderr)
+    v["schedule"] = times
+    write_atomic(VAULT, v)
+
+    log = str(HOME.absolute() / "ping.log")
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    plist.write_bytes(plistlib.dumps({
+        "Label": "ccpool.ping",
+        # abspath, not resolve(): a brew symlink must stay a symlink, because
+        # a brew upgrade deletes the versioned Cellar folder it points into.
+        "ProgramArguments": [sys.executable, os.path.abspath(sys.argv[0]), "ping"],
+        # No Weekday key: launchd reads a missing key as a wildcard, so every day.
+        "StartCalendarInterval": [{"Hour": int(t[:2]), "Minute": int(t[3:])}
+                                  for t in times],
+        # launchd starts a job with a bare environment; without these a custom
+        # CCPOOL_HOME would ping a different vault. The home is always absolute:
+        # launchd starts the job in `/`, so a relative home would point at `/<rel>`.
+        "EnvironmentVariables": {
+            **{k: val for k, val in os.environ.items() if k.startswith("CCPOOL_")},
+            "CCPOOL_HOME": str(HOME.absolute())},
+        "StandardOutPath": log,
+        "StandardErrorPath": log,
+    }))
+    # bootstrap refuses a label that is already loaded, so unload it first.
+    subprocess.run(["launchctl", "bootout", f"{domain}/ccpool.ping"],
+                   capture_output=True)
+    r = subprocess.run(["launchctl", "bootstrap", domain, str(plist)],
+                       capture_output=True, text=True)
+    if r.returncode:
+        print(r.stderr.strip(), file=sys.stderr)
+        print(f"ccpool: times stored in {VAULT}, but launchd did not load {plist}. "
+              f"It loads at the next login, or after `ccpool schedule "
+              f"{' '.join(times)}` again", file=sys.stderr)
+        return 1
+    print(f"ccpool: ping at {' '.join(times)} every day, log in {log}",
+          file=sys.stderr)
     return 0
 
 
@@ -885,6 +1042,14 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("status", help="probe every account's real quota (costs a call each)")
     p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("ping", help="start every account's 5h window now (costs a call each)")
+    p.set_defaults(fn=cmd_ping)
+
+    p = sub.add_parser("schedule", help="run `ping` every day at these times "
+                                        "(macOS launchd); `off` removes it")
+    p.add_argument("times", nargs="*", metavar="HH:MM")
+    p.set_defaults(fn=cmd_schedule)
 
     p = sub.add_parser("rm", help="forget an account")
     p.add_argument("name"); p.set_defaults(fn=cmd_rm)
